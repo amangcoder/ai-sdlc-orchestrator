@@ -462,8 +462,6 @@ def _print_orchestration_plan(plan, console: Console) -> None:
     flags = []
     if plan.custom_workflow:
         flags.append("custom pipeline")
-    if plan.enhanced_perception:
-        flags.append("enhanced perception")
     flags_str = f"  ({', '.join(flags)})" if flags else ""
 
     console.print(f"[bold cyan]Proposed Pipeline:[/bold cyan] [bold]{wf_label}[/bold]{flags_str}")
@@ -791,9 +789,6 @@ def main() -> None:
 
         workflow_type = plan.workflow_type
         custom_workflow = plan.custom_workflow
-        if plan.enhanced_perception:
-            config.enhanced_perception = True
-
         # Use the enriched feature request for the actual run
         args.feature_request = feature_request
     else:

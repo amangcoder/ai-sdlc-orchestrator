@@ -159,7 +159,6 @@ class TestPromptTemplateFormatting:
         current_plan_json = json.dumps({
             "workflow_type": "feature_development",
             "custom_workflow": None,
-            "enhanced_perception": False,
             "rationale": "test",
             "speed_mode": speed_mode.value,
         })
