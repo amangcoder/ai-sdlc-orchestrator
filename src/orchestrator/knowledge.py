@@ -89,7 +89,7 @@ def ensure_gitignore_entries(project_root: Path, entries: list[str] | None = Non
     Idempotent — only appends entries that are missing.
     """
     if entries is None:
-        entries = [".knowledge/", "workspace/"]
+        entries = [".knowledge/", ".graphify/", "workspace/"]
 
     gitignore_path = project_root / ".gitignore"
 
@@ -118,10 +118,16 @@ def ensure_gitignore_entries(project_root: Path, entries: list[str] | None = Non
 
 
 def _knowledge_is_fresh(project_root: Path, max_age_minutes: int, richness: str = "rich") -> bool:
-    """Check if the .knowledge/ directory is recent enough to skip rebuilding.
+    """Check if the .knowledge/ directory is still valid for the current source state.
 
-    Also invalidates the cache if the requested richness level differs from
-    what was used in the last build.
+    Knowledge is fresh when ALL of the following are true:
+    1. .knowledge/index.json exists and is parseable
+    2. The richness level matches what was used in the last build
+    3. No source files have been modified since the knowledge was built
+
+    The ``max_age_minutes`` parameter acts as a staleness cap — even if no
+    files changed, force a rebuild after this many minutes to pick up any
+    external changes (dependency updates, env changes, etc.).
     """
     index_path = project_root / ".knowledge" / "index.json"
     if not index_path.exists():
@@ -141,9 +147,66 @@ def _knowledge_is_fresh(project_root: Path, max_age_minutes: int, richness: str 
             return False
         built_at = datetime.fromisoformat(last_built.replace("Z", "+00:00"))
         age_minutes = (datetime.now(timezone.utc) - built_at).total_seconds() / 60
-        return age_minutes < max_age_minutes
+
+        # Staleness cap: always rebuild after max_age_minutes regardless
+        if age_minutes >= max_age_minutes:
+            return False
+
+        # Check if any source files were modified since the build
+        built_ts = built_at.timestamp()
+        if _any_source_modified_since(project_root, built_ts):
+            return False
+
+        return True
     except (json.JSONDecodeError, ValueError, OSError):
         return False
+
+
+# Directories to skip when scanning for modified source files
+_SKIP_DIRS = frozenset({
+    ".knowledge", ".graphify", ".git", "node_modules", "__pycache__",
+    ".mypy_cache", ".pytest_cache", ".ruff_cache", "workspace",
+    ".claude", ".venv", "venv", "dist", "build", ".tox", ".eggs",
+})
+
+# Source extensions worth tracking for freshness
+_SOURCE_EXTENSIONS = frozenset({
+    ".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".java",
+    ".rb", ".php", ".swift", ".kt", ".c", ".cpp", ".h", ".hpp",
+    ".cs", ".vue", ".svelte", ".html", ".css", ".scss",
+    ".sql", ".graphql", ".proto", ".yaml", ".yml", ".json",
+    ".toml", ".md",
+})
+
+
+def _any_source_modified_since(project_root: Path, since_ts: float) -> bool:
+    """Return True if any source file under project_root was modified after since_ts.
+
+    Walks the directory tree, skipping non-source directories and files.
+    Returns as soon as the first modified file is found (short-circuit).
+    """
+    import os
+
+    for dirpath, dirnames, filenames in os.walk(project_root):
+        # Prune skipped directories in-place
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in _SKIP_DIRS and not d.startswith(".")
+        ]
+
+        for fname in filenames:
+            ext = Path(fname).suffix.lower()
+            if ext not in _SOURCE_EXTENSIONS:
+                continue
+
+            fpath = os.path.join(dirpath, fname)
+            try:
+                if os.stat(fpath).st_mtime > since_ts:
+                    return True
+            except OSError:
+                continue
+
+    return False
 
 
 async def build_knowledge(
@@ -154,6 +217,7 @@ async def build_knowledge(
     richness: str = "rich",
     skip_vectors: bool = False,
     skip_features: bool = False,
+    embedding_model: str = "local-large",
 ) -> KnowledgeResult:
     """Build AICoder knowledge base for the target project.
 
@@ -203,15 +267,24 @@ async def build_knowledge(
     if skip_features:
         cmd.append("--skip-features")
 
+    # Increase Node heap to handle large projects (default 4GB is insufficient
+    # for rich-mode ts-morph analysis on 500+ file codebases)
+    import os as _os
+    env = {**_os.environ, "NODE_OPTIONS": "--max-old-space-size=8192"}
+    if embedding_model:
+        env["EMBEDDING_MODEL"] = embedding_model
+
     start = time.monotonic()
     try:
+        # Stream stderr live so progress is visible; capture stdout
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            stderr=None,  # inherit — streams to terminal in real time
             cwd=str(aicoder_dir),
+            env=env,
         )
-        stdout, stderr = await asyncio.wait_for(
+        stdout, _ = await asyncio.wait_for(
             proc.communicate(),
             timeout=timeout_seconds,
         )
@@ -235,10 +308,9 @@ async def build_knowledge(
     build_time_ms = (time.monotonic() - start) * 1000
 
     if proc.returncode != 0:
-        error_text = stderr.decode()[:500] if stderr else "Unknown error"
         return KnowledgeResult(
             success=False,
-            error=f"Knowledge build failed (exit {proc.returncode}): {error_text}",
+            error=f"Knowledge build failed (exit {proc.returncode})",
         )
 
     # Read the index to get file count
@@ -698,3 +770,71 @@ def _read_json(path: Path) -> Any:
         return json.loads(path.read_text())
     except (json.JSONDecodeError, OSError):
         return None
+
+
+async def bootstrap_knowledge(
+    project_root: Path,
+    config: Any,
+) -> str:
+    """Build Graphify + AICoder knowledge and return the codebase brief.
+
+    Called from main.py BEFORE speed classification so the classifier gets
+    rich codebase context instead of a crude filesystem walk. The subsequent
+    engine.run() call will skip the rebuild via skip_if_fresh_minutes.
+
+    Returns the synthesized brief string (empty string on failure).
+    """
+    brief = ""
+
+    # Step 1: Build Graphify graph (if enabled) so AICoder Phase 8.5 picks it up
+    if config.graphify.enabled:
+        try:
+            from orchestrator.graphify import build_graphify
+            graphify_result = await build_graphify(
+                project_root=project_root,
+                graphify_path=config.graphify.graphify_path,
+                timeout_seconds=config.graphify.build_timeout_seconds,
+                skip_if_fresh_minutes=config.graphify.skip_if_fresh_minutes,
+                output_dir=config.graphify.output_dir,
+            )
+            if graphify_result.success:
+                logger.info(
+                    "Graphify: %d nodes, %d edges in %.0fms",
+                    graphify_result.node_count,
+                    graphify_result.edge_count,
+                    graphify_result.build_time_ms,
+                )
+            else:
+                logger.debug("Graphify build skipped/failed: %s", graphify_result.error)
+        except Exception as e:
+            logger.debug("Graphify bootstrap error (non-fatal): %s", e)
+
+    # Step 2: Build AICoder knowledge
+    if not config.knowledge.enabled:
+        return brief
+
+    result = await build_knowledge(
+        project_root=project_root,
+        aicoder_path=config.knowledge.aicoder_path,
+        timeout_seconds=config.knowledge.build_timeout_seconds,
+        skip_if_fresh_minutes=config.knowledge.skip_if_fresh_minutes,
+        richness=config.knowledge.richness,
+        skip_vectors=config.knowledge.skip_vectors,
+        skip_features=config.knowledge.skip_features,
+        embedding_model=getattr(config.knowledge, "embedding_model", ""),
+    )
+
+    if result.success and config.knowledge.inject_brief:
+        brief = synthesize_brief(
+            result.knowledge_root,
+            max_files=config.knowledge.brief_max_files,
+            max_symbols=config.knowledge.brief_max_symbols,
+        )
+        logger.info(
+            "Knowledge bootstrapped: %d files, brief=%d chars",
+            result.file_count, len(brief),
+        )
+    elif not result.success:
+        logger.warning("Knowledge bootstrap failed: %s", result.error)
+
+    return brief

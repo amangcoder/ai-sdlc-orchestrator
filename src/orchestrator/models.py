@@ -869,6 +869,7 @@ class WorkflowTaskState(BaseModel):
     acceptance_criteria: list[str] = Field(default_factory=list)
     dependencies: list[str] = Field(default_factory=list)
     stitch_screens: list[StitchScreen] = Field(default_factory=list)
+    estimated_complexity: Complexity = Complexity.MEDIUM
     status: TaskStatus = TaskStatus.PENDING
     retry_count: int = 0
     started_at: datetime | None = None
@@ -998,6 +999,7 @@ class KnowledgeConfig(BaseModel):
     brief_max_files: int = 30
     brief_max_symbols: int = 15
     cleanup_mcp_config: bool = True
+    embedding_model: str = "local-large"  # local-large (codesage-base 1024d), local (768d), huggingface, ollama, openai
     skip_vectors: bool = False
     skip_features: bool = False
     watcher_enabled: bool = True
@@ -1012,6 +1014,29 @@ class KnowledgeContext(BaseModel):
     mcp_server_config: dict[str, Any] | None = None  # MCP server dict for direct SDK injection
     build_time_ms: float = 0.0
     file_count: int = 0
+
+
+class GraphifyConfig(BaseModel):
+    """Configuration for Graphify knowledge graph enrichment.
+
+    When enabled, Graphify builds a knowledge graph via tree-sitter AST
+    parsing and merges the results into AICoder's .knowledge/ directory,
+    enriching existing MCP tools (explore_graph, find_callers, etc.)
+    with richer relationship data and community clusters.
+    """
+    enabled: bool = False              # opt-in; set to true to enrich AICoder with graph data
+    graphify_path: str = ""            # absolute path to graphify installation; empty = auto-detect
+    build_timeout_seconds: int = 120   # AST pass is fast; LLM pass (non-code files) may be slow
+    skip_if_fresh_minutes: int = 60    # skip rebuild if graph was built within this many minutes
+    output_dir: str = ".graphify"      # directory for raw graphify outputs (relative to project root)
+
+
+class GraphifyContext(BaseModel):
+    """Runtime context tracking Graphify build results."""
+    graph_root: str = ""               # path to .graphify/ directory
+    build_time_ms: float = 0.0
+    node_count: int = 0                # nodes in .graphify/graph.json
+    edge_count: int = 0                # edges in .graphify/graph.json
 
 
 class KnowledgeBaseMcpConfig(BaseModel):
@@ -1292,6 +1317,7 @@ class OrchestratorConfig(BaseModel):
     max_budget_usd: float = 50.0
     default_workflow: WorkflowType = WorkflowType.FEATURE_DEVELOPMENT
     confirm: bool = False
+    auto_approve: bool = False
     checklist_verify: bool = True
     tech_stack_confirmation: bool = True
     max_concurrent_agents: int = 10
@@ -1310,6 +1336,8 @@ class OrchestratorConfig(BaseModel):
     claude_flow: ClaudeFlowConfig = Field(default_factory=ClaudeFlowConfig)
     container: ContainerConfig = Field(default_factory=ContainerConfig)
     knowledge_context: KnowledgeContext | None = None
+    graphify: GraphifyConfig = Field(default_factory=GraphifyConfig)
+    graphify_context: GraphifyContext | None = None
     knowledge_base_mcp: KnowledgeBaseMcpConfig = Field(default_factory=KnowledgeBaseMcpConfig)
     test_runner: TestRunnerConfig = Field(default_factory=TestRunnerConfig)
     research_cache: ResearchCacheConfig = Field(default_factory=ResearchCacheConfig)

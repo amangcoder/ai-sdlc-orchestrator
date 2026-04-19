@@ -21,6 +21,7 @@ from orchestrator.knowledge import (
     synthesize_brief,
     update_cumulative_context,
 )
+from orchestrator.graphify import build_graphify
 from orchestrator.knowledge_base_mcp import get_knowledge_base_mcp_config
 from orchestrator.test_runner import (
     cleanup_test_runner_mcp_config,
@@ -42,6 +43,7 @@ from orchestrator.crash_recovery import (
 from orchestrator.models import (
     EngTaskState,
     Finding,
+    GraphifyContext,
     KnowledgeContext,
     ModelTier,
     OrchestratorConfig,
@@ -358,7 +360,35 @@ class OrchestratorEngine:
             source="cli",
         )
 
-        # Bootstrap AICoder knowledge (if enabled)
+        # Build Graphify graph BEFORE AICoder knowledge (if enabled).
+        # Graphify produces .graphify/graph.json which AICoder's Phase 8.5
+        # picks up and merges into .knowledge/graph/ during the knowledge build.
+        if self.config.graphify.enabled:
+            graphify_result = await build_graphify(
+                project_root=self.project_root,
+                graphify_path=self.config.graphify.graphify_path,
+                timeout_seconds=self.config.graphify.build_timeout_seconds,
+                skip_if_fresh_minutes=self.config.graphify.skip_if_fresh_minutes,
+                output_dir=self.config.graphify.output_dir,
+            )
+            if graphify_result.success:
+                self.config.graphify_context = GraphifyContext(
+                    graph_root=str(graphify_result.graph_root or ""),
+                    build_time_ms=graphify_result.build_time_ms,
+                    node_count=graphify_result.node_count,
+                    edge_count=graphify_result.edge_count,
+                )
+                logger.info(
+                    "Graphify: %d nodes, %d edges in %.0fms",
+                    graphify_result.node_count,
+                    graphify_result.edge_count,
+                    graphify_result.build_time_ms,
+                )
+            else:
+                logger.warning("Graphify build failed: %s", graphify_result.error)
+
+        # Bootstrap AICoder knowledge (if enabled).
+        # AICoder's Phase 8.5 auto-merges .graphify/graph.json if present.
         if self.config.knowledge.enabled:
             knowledge_result = await build_knowledge(
                 project_root=self.project_root,
@@ -368,6 +398,7 @@ class OrchestratorEngine:
                 richness=self.config.knowledge.richness,
                 skip_vectors=self.config.knowledge.skip_vectors,
                 skip_features=self.config.knowledge.skip_features,
+                embedding_model=self.config.knowledge.embedding_model,
             )
             if knowledge_result.success:
                 brief = ""
@@ -725,6 +756,7 @@ class OrchestratorEngine:
         else:
             workflow = select_workflow(state.workflow_type)
 
+        approval_callback = (lambda _step: True) if self.config.auto_approve else None
         engine = WorkflowEngine(
             workflow=workflow,
             state=state,
@@ -734,6 +766,7 @@ class OrchestratorEngine:
             dry_run=self.dry_run,
             interrupt_manager=self.interrupt_manager,
             confirm_callback=self.confirm_callback,
+            approval_callback=approval_callback,
             crash_manager=self._crash_manager,
             artifact_manager=self._artifact_manager,
         )
@@ -788,6 +821,7 @@ class OrchestratorEngine:
         else:
             workflow = select_workflow(state.workflow_type)
 
+        approval_callback = (lambda _step: True) if self.config.auto_approve else None
         engine = WorkflowEngine(
             workflow=workflow,
             state=state,
@@ -797,6 +831,7 @@ class OrchestratorEngine:
             dry_run=self.dry_run,
             interrupt_manager=self.interrupt_manager,
             confirm_callback=self.confirm_callback,
+            approval_callback=approval_callback,
         )
 
         state = await engine.rework_unresolved_verdicts()
@@ -1600,6 +1635,16 @@ class OrchestratorEngine:
         if phase_name.lower() not in _REINDEX_AFTER:
             return
 
+        # Rebuild Graphify first so AICoder's Phase 8.5 picks up fresh graph data
+        if self.config.graphify.enabled:
+            await build_graphify(
+                project_root=self.project_root,
+                graphify_path=self.config.graphify.graphify_path,
+                timeout_seconds=self.config.graphify.build_timeout_seconds,
+                skip_if_fresh_minutes=0,  # Force rebuild after code changes
+                output_dir=self.config.graphify.output_dir,
+            )
+
         logger.info(f"Re-indexing knowledge base after {phase_name} phase...")
         result = await build_knowledge(
             project_root=self.project_root,
@@ -1609,9 +1654,9 @@ class OrchestratorEngine:
             richness=self.config.knowledge.richness,
             skip_vectors=self.config.knowledge.skip_vectors,
             skip_features=self.config.knowledge.skip_features,
+            embedding_model=self.config.knowledge.embedding_model,
         )
         if result.success:
-            # Update the knowledge context with fresh data
             if self.config.knowledge.inject_brief:
                 brief = synthesize_brief(
                     result.knowledge_root,

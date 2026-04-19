@@ -12,10 +12,12 @@ from pathlib import Path
 from typing import Any
 
 from orchestrator.agents import AgentInvocation, AgentResult, invoke_agent, invoke_agents_parallel
+from orchestrator.graphify import build_graphify
 from orchestrator.knowledge import build_knowledge, synthesize_brief, update_cumulative_context
 from orchestrator.knowledge_watcher import KnowledgeWatcher
 from orchestrator.models import (
     AgentRole,
+    Complexity,
     ModelTier,
     OrchestratorConfig,
     PhaseState,
@@ -32,6 +34,7 @@ from orchestrator.models import (
     WorkflowTaskState,
     normalize_verdict,
 )
+from orchestrator.model_routing import RoutingMode
 from orchestrator.research_cache import (
     cleanup_research_mcp_config,
     extract_research_from_artifact,
@@ -43,6 +46,15 @@ from orchestrator.roles import get_role, role_to_legacy_agent_name, validate_rol
 from orchestrator.validation import _fix_invalid_json_escapes, validate_artifact_file
 
 logger = logging.getLogger(__name__)
+
+# Ordered from cheapest to most capable — used for one-tier downgrade.
+_MODEL_TIER_ORDER: list[ModelTier] = [ModelTier.HAIKU, ModelTier.SONNET, ModelTier.OPUS]
+
+
+def _downgrade_model_tier(model: ModelTier) -> ModelTier:
+    """Return the next cheaper model tier, or the same tier if already at the floor."""
+    idx = _MODEL_TIER_ORDER.index(model) if model in _MODEL_TIER_ORDER else -1
+    return _MODEL_TIER_ORDER[max(0, idx - 1)]
 
 
 # ---------------------------------------------------------------------------
@@ -2750,6 +2762,16 @@ class WorkflowEngine:
 
             logger.info("Rebuilding knowledge index...")
             try:
+                # Rebuild Graphify first so AICoder's Phase 8.5 picks up fresh graph
+                if self.config.graphify.enabled:
+                    await build_graphify(
+                        project_root=self.project_root,
+                        graphify_path=self.config.graphify.graphify_path,
+                        timeout_seconds=self.config.graphify.build_timeout_seconds,
+                        skip_if_fresh_minutes=0,
+                        output_dir=self.config.graphify.output_dir,
+                    )
+
                 result = await build_knowledge(
                     project_root=self.project_root,
                     aicoder_path=self.config.knowledge.aicoder_path,
@@ -2758,6 +2780,7 @@ class WorkflowEngine:
                     richness=self.config.knowledge.richness,
                     skip_vectors=False,
                     skip_features=False,
+                    embedding_model=self.config.knowledge.embedding_model,
                 )
                 if result.success and self.config.knowledge.inject_brief:
                     brief = synthesize_brief(
@@ -2858,6 +2881,30 @@ class WorkflowEngine:
         model = agent_config.model if agent_config else ModelTier.SONNET
         max_turns = agent_config.max_turns if agent_config else 40
         escalation_model = agent_config.escalation_model if agent_config else None
+
+        # Complexity-aware model routing: use the architect's estimated_complexity
+        # to shift the model tier per task rather than running every task at the
+        # same flat config level.
+        #
+        # high complexity  → use escalation_model upfront (don't wait for a retry)
+        # low complexity   → downgrade one tier to save cost, unless the routing
+        #                    mode explicitly wants high quality everywhere
+        _routing_mode = self.config.routing_mode
+        _quality_locked = _routing_mode in (RoutingMode.OVERKILL.value, RoutingMode.SUPERSONNET.value)
+        if task.estimated_complexity is Complexity.HIGH and escalation_model:
+            logger.info(
+                f"Proactively escalating {task.task_id} to {escalation_model.value} "
+                f"(estimated_complexity=high)"
+            )
+            model = escalation_model
+        elif task.estimated_complexity is Complexity.LOW and not _quality_locked:
+            downgraded = _downgrade_model_tier(model)
+            if downgraded != model:
+                logger.info(
+                    f"Downgrading {task.task_id} from {model.value} to {downgraded.value} "
+                    f"(estimated_complexity=low)"
+                )
+                model = downgraded
 
         prompt = self._build_task_prompt(step, task, workspace)
 
@@ -3125,6 +3172,7 @@ class WorkflowEngine:
             richness=self.config.knowledge.richness,
             skip_vectors=self.config.knowledge.skip_vectors,
             skip_features=self.config.knowledge.skip_features,
+            embedding_model=self.config.knowledge.embedding_model,
         )
         await self._knowledge_watcher.start()
 
@@ -3161,6 +3209,19 @@ class WorkflowEngine:
         if step_name.lower() not in _REINDEX_AFTER:
             return
 
+        # Rebuild Graphify first so AICoder's Phase 8.5 picks up fresh graph data
+        if self.config.graphify.enabled:
+            try:
+                await build_graphify(
+                    project_root=self.project_root,
+                    graphify_path=self.config.graphify.graphify_path,
+                    timeout_seconds=self.config.graphify.build_timeout_seconds,
+                    skip_if_fresh_minutes=0,
+                    output_dir=self.config.graphify.output_dir,
+                )
+            except Exception as ge:
+                logger.debug("Graphify rebuild error (non-fatal): %s", ge)
+
         logger.info(f"Re-indexing knowledge base after '{step_name}' step...")
         result = await build_knowledge(
             project_root=self.project_root,
@@ -3170,6 +3231,7 @@ class WorkflowEngine:
             richness=self.config.knowledge.richness,
             skip_vectors=self.config.knowledge.skip_vectors,
             skip_features=self.config.knowledge.skip_features,
+            embedding_model=self.config.knowledge.embedding_model,
         )
         if result.success:
             if self.config.knowledge.inject_brief:
@@ -3344,6 +3406,12 @@ class WorkflowEngine:
                         if isinstance(s, dict) and "name" in s and "screen_id" in s:
                             stitch_screens.append(StitchScreen(name=s["name"], screen_id=s["screen_id"]))
 
+                    raw_complexity = t.get("estimated_complexity", "medium")
+                    try:
+                        complexity = Complexity(raw_complexity)
+                    except ValueError:
+                        complexity = Complexity.MEDIUM
+
                     result.append(WorkflowTaskState(
                         task_id=t.get("task_id", f"TASK-{existing_count + i + 1:03d}"),
                         workflow_step=step.name,
@@ -3354,6 +3422,7 @@ class WorkflowEngine:
                         acceptance_criteria=t.get("acceptance_criteria", []),
                         dependencies=t.get("dependencies", []),
                         stitch_screens=stitch_screens,
+                        estimated_complexity=complexity,
                     ))
                 if result:
                     return result

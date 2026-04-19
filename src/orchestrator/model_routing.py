@@ -260,12 +260,23 @@ Respond with ONLY a JSON object — no preamble, no trailing text:
 </user_request>"""
 
 
-async def auto_classify_speed(feature_request: str, project_root: Path) -> SpeedMode:
+async def auto_classify_speed(
+    feature_request: str,
+    project_root: Path,
+    codebase_brief: str = "",
+) -> SpeedMode:
     """Classify a feature request into a SpeedMode using a single Haiku LLM call.
 
     Makes exactly one Haiku-tier call to classify the feature request into a
     complexity tier (trivial/small/medium/large), then maps it to a SpeedMode.
     Applies risk-flag escalation: trivial/small with risk signals → THOROUGH.
+
+    Args:
+        feature_request: The user's feature request text.
+        project_root: Path to the target project.
+        codebase_brief: Pre-built knowledge brief from bootstrap_knowledge().
+            When provided, used as classifier context instead of the
+            filesystem walk from _assess_codebase(). Truncated to 500 chars.
 
     Falls back to SpeedMode.STANDARD on any failure (timeout, parse error,
     import error, etc.) without raising.
@@ -275,13 +286,16 @@ async def auto_classify_speed(feature_request: str, project_root: Path) -> Speed
     try:
         # Lazy imports — avoids circular imports at module load time.
         from orchestrator.agents import AgentInvocation as _AI, _invoke_via_cli, _invoke_via_sdk  # noqa: PLC0415
-        from orchestrator.self_orchestrate import _assess_codebase  # noqa: PLC0415
 
-        # Gather a brief codebase summary for context (best-effort).
-        try:
-            codebase_context: str = _assess_codebase(project_root)[:200]
-        except Exception:
-            codebase_context = ""
+        # Use knowledge brief if available (richer than filesystem walk).
+        if codebase_brief:
+            codebase_context = codebase_brief[:500]
+        else:
+            from orchestrator.self_orchestrate import _assess_codebase  # noqa: PLC0415
+            try:
+                codebase_context = _assess_codebase(project_root)[:200]
+            except Exception:
+                codebase_context = ""
 
         prompt = _CLASSIFIER_PROMPT_TEMPLATE.format(
             codebase_context=codebase_context,

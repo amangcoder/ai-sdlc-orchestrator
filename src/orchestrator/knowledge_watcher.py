@@ -83,6 +83,7 @@ class KnowledgeWatcher:
         richness: str = "rich",
         skip_vectors: bool = False,
         skip_features: bool = False,
+        embedding_model: str = "local-large",
     ) -> None:
         self.project_root = project_root
         self.aicoder_path = aicoder_path
@@ -95,6 +96,7 @@ class KnowledgeWatcher:
         self.richness = richness
         self.skip_vectors = skip_vectors
         self.skip_features = skip_features
+        self.embedding_model = embedding_model
 
         self._task: asyncio.Task | None = None
         self._stop_event = asyncio.Event()
@@ -249,6 +251,7 @@ class KnowledgeWatcher:
             richness=self.richness,
             skip_vectors=self.skip_vectors,
             skip_features=self.skip_features,
+            embedding_model=self.embedding_model,
         )
 
         elapsed_ms = (time.monotonic() - start) * 1000

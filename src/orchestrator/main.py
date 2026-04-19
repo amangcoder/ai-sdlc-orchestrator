@@ -764,12 +764,29 @@ def main() -> None:
         args.feature_request = sanitize_feature_request(args.feature_request)
     if args.confirm:
         config.confirm = True
+    if args.yes:
+        config.auto_approve = True
+        config.tech_stack_confirmation = False
     if args.tech_stack_confirmation is not None:
         config.tech_stack_confirmation = args.tech_stack_confirmation
     if args.max_concurrent_agents is not None:
         config.max_concurrent_agents = args.max_concurrent_agents
     if args.checklist_verify is not None:
         config.checklist_verify = args.checklist_verify
+
+    # Bootstrap knowledge BEFORE speed classification so the classifier
+    # gets rich codebase context (module structure, key symbols, architecture)
+    # instead of a crude filesystem walk. engine.run() will skip the rebuild
+    # since .knowledge/ will be fresh.
+    codebase_brief = ""
+    if config.knowledge.enabled and not args.rework_verdicts_run_id:
+        from orchestrator.knowledge import bootstrap_knowledge
+        project_root = Path.cwd()
+        console = Console()
+        console.print("[dim]Building codebase knowledge...[/dim]")
+        codebase_brief = asyncio.run(bootstrap_knowledge(project_root, config))
+        if codebase_brief:
+            console.print(f"[green]Knowledge ready[/green] ({len(codebase_brief)} chars)\n")
 
     # Speed mode handling: auto-classify if not explicitly set
     # (skip for --rework-verdicts which doesn't run the normal pipeline)
@@ -785,7 +802,9 @@ def main() -> None:
             project_root = Path.cwd()
             console = Console()
             console.print("[dim]Auto-classifying speed mode...[/dim]")
-            speed_mode = asyncio.run(auto_classify_speed(args.feature_request, project_root))
+            speed_mode = asyncio.run(
+                auto_classify_speed(args.feature_request, project_root, codebase_brief)
+            )
             console.print(f"[green]Selected speed mode:[/green] {speed_mode.value}\n")
 
         apply_speed_mode(config, speed_mode)

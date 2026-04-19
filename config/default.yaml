@@ -64,13 +64,25 @@ debate:
   brainstormer_max_turns: 30
   mediator_max_turns: 40
 
+# --- Graphify knowledge graph (enriches AICoder .knowledge/ with richer graph data) ---
+# When enabled, runs Graphify's tree-sitter AST pass on the target project and
+# merges the resulting graph (communities, confidence-scored edges, god nodes)
+# into AICoder's .knowledge/graph/ directory. Existing MCP tools (explore_graph,
+# find_callers, get_project_overview) automatically serve the enriched data.
+graphify:
+  enabled: false                      # set to true to enrich AICoder with Graphify graph data
+  graphify_path: ""                   # absolute path to graphify installation; empty = auto-detect
+  build_timeout_seconds: 120          # AST pass is fast; LLM pass (non-code files) may take longer
+  skip_if_fresh_minutes: 5            # skip rebuild if graph was built within this many minutes
+  output_dir: ".graphify"             # directory for raw graphify outputs (relative to project root)
+
 # --- AICoder knowledge integration (codebase indexing for faster agent exploration) ---
 knowledge:
   enabled: true                      # set to false to disable knowledge integration
   aicoder_path: ""                   # absolute path to AICoder installation; empty = auto-detect
   richness: rich                     # minimal | standard | rich — depth of knowledge extraction
-  build_timeout_seconds: 60          # max time for knowledge build
-  skip_if_fresh_minutes: 60          # skip rebuild if .knowledge/ was built within this many minutes (1 hour — knowledge built once per pipeline run)
+  build_timeout_seconds: 180         # max time for knowledge build (rich mode on large projects needs 2-3 min)
+  skip_if_fresh_minutes: 5           # skip rebuild if .knowledge/ was built within this many minutes
   inject_brief: true                 # inject codebase brief into agent prompts
   inject_artifact_digests: true      # inject condensed artifact digests into downstream prompts
   cumulative_context: true           # maintain context.md with decisions from each phase
@@ -78,6 +90,7 @@ knowledge:
   brief_max_files: 30                # max files to include in brief summaries
   brief_max_symbols: 15              # max top symbols to include
   cleanup_mcp_config: true           # remove MCP config from target project after pipeline completes
+  embedding_model: local-large        # embedding provider for Phase 7: local-large (codesage-base 1024d on localhost:8484), local (768d), huggingface, ollama, openai
   skip_vectors: false                # skip embedding generation (Phase 7) — saves time when semantic search isn't needed
   skip_features: false               # skip feature discovery (Phase 9) — saves time when feature clustering isn't needed
   watcher_enabled: false             # watch for file changes during implementation and rebuild .knowledge (disabled to prevent cascading rebuilds during implementation phases)

@@ -157,6 +157,17 @@ class RunTracker:
             if _mapped_mode:
                 config.routing_mode = _mapped_mode
 
+        # Bootstrap knowledge before speed classification
+        codebase_brief = ""
+        if config.knowledge.enabled:
+            try:
+                from orchestrator.knowledge import bootstrap_knowledge
+                codebase_brief = asyncio.run(
+                    bootstrap_knowledge(Path.cwd(), config)
+                )
+            except Exception:
+                pass  # Non-fatal — classifier falls back to filesystem walk
+
         # speed mode
         if request.speed is not None:
             from orchestrator.model_routing import apply_speed_mode, auto_classify_speed
@@ -165,7 +176,7 @@ class RunTracker:
             speed_mode = SpeedMode(request.speed)
             if speed_mode == SpeedMode.AUTO:
                 speed_mode = asyncio.run(
-                    auto_classify_speed(request.feature_request, Path.cwd())
+                    auto_classify_speed(request.feature_request, Path.cwd(), codebase_brief)
                 )
             apply_speed_mode(config, speed_mode)
 

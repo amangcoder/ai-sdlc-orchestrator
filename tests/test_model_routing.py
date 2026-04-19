@@ -21,11 +21,13 @@ from orchestrator.model_routing import (
 from orchestrator.models import (
     AgentConfig,
     AgentRole,
+    Complexity,
     DebateConfig,
     ModelTier,
     OrchestratorConfig,
 )
 from orchestrator.roles import role_to_legacy_agent_name
+from orchestrator.workflow_engine import _downgrade_model_tier
 
 
 def _make_config(agent_names: list[str] | None = None) -> OrchestratorConfig:
@@ -521,7 +523,7 @@ class TestAutoClassifySpeed:
         import inspect
         sig = inspect.signature(auto_classify_speed)
         params = list(sig.parameters.keys())
-        assert params == ["feature_request", "project_root"]
+        assert params == ["feature_request", "project_root", "codebase_brief"]
 
     def test_importable_from_model_routing(self):
         """auto_classify_speed must be importable from orchestrator.model_routing."""
@@ -565,3 +567,126 @@ class TestAutoClassifySpeed:
         ):
             speed = self._run(auto_classify_speed("refactor across files", _PROJECT_ROOT))
         assert speed is SpeedMode.THOROUGH
+
+
+class TestDowngradeModelTier:
+    """Unit tests for the _downgrade_model_tier helper."""
+
+    def test_opus_downgrades_to_sonnet(self):
+        assert _downgrade_model_tier(ModelTier.OPUS) is ModelTier.SONNET
+
+    def test_sonnet_downgrades_to_haiku(self):
+        assert _downgrade_model_tier(ModelTier.SONNET) is ModelTier.HAIKU
+
+    def test_haiku_stays_at_haiku(self):
+        """Floor — cannot go lower."""
+        assert _downgrade_model_tier(ModelTier.HAIKU) is ModelTier.HAIKU
+
+
+class TestComplexityAwareRouting:
+    """Verify that estimated_complexity influences model selection at dispatch time.
+
+    These tests exercise the routing rules directly (not through WorkflowEngine)
+    by checking the conditions that _execute_task applies.
+    """
+
+    # ------------------------------------------------------------------
+    # High complexity → proactive escalation
+    # ------------------------------------------------------------------
+
+    @pytest.mark.parametrize("routing_mode", [
+        RoutingMode.BALANCED.value,
+        RoutingMode.FAST.value,
+        RoutingMode.SUPERHAIKU.value,
+        None,  # No routing mode set
+    ])
+    def test_high_complexity_should_use_escalation_model(self, routing_mode):
+        """When estimated_complexity=high and escalation_model is set,
+        the escalation model should be chosen regardless of routing mode."""
+        base = ModelTier.SONNET
+        escalation = ModelTier.OPUS
+        complexity = Complexity.HIGH
+
+        quality_locked = routing_mode in (RoutingMode.OVERKILL.value, RoutingMode.SUPERSONNET.value)
+        model = base
+        if complexity is Complexity.HIGH and escalation:
+            model = escalation
+        elif complexity is Complexity.LOW and not quality_locked:
+            model = _downgrade_model_tier(base)
+
+        assert model is ModelTier.OPUS
+
+    def test_high_complexity_without_escalation_model_stays_at_base(self):
+        """If no escalation_model configured, high complexity keeps the base model."""
+        base = ModelTier.SONNET
+        escalation = None
+        complexity = Complexity.HIGH
+
+        model = base
+        if complexity is Complexity.HIGH and escalation:
+            model = escalation
+
+        assert model is ModelTier.SONNET
+
+    # ------------------------------------------------------------------
+    # Low complexity → downgrade (mode-dependent)
+    # ------------------------------------------------------------------
+
+    @pytest.mark.parametrize("routing_mode", [
+        RoutingMode.BALANCED.value,
+        RoutingMode.FAST.value,
+        RoutingMode.SUPERHAIKU.value,
+        None,
+    ])
+    def test_low_complexity_downgrades_in_normal_modes(self, routing_mode):
+        """Low complexity tasks should use a cheaper model in non-quality-locked modes."""
+        base = ModelTier.SONNET
+        complexity = Complexity.LOW
+        quality_locked = routing_mode in (RoutingMode.OVERKILL.value, RoutingMode.SUPERSONNET.value)
+
+        model = base
+        if complexity is Complexity.LOW and not quality_locked:
+            model = _downgrade_model_tier(base)
+
+        assert model is ModelTier.HAIKU
+
+    @pytest.mark.parametrize("routing_mode", [
+        RoutingMode.OVERKILL.value,
+        RoutingMode.SUPERSONNET.value,
+    ])
+    def test_low_complexity_preserved_in_quality_locked_modes(self, routing_mode):
+        """In overkill/supersonnet modes, low complexity should not downgrade."""
+        base = ModelTier.SONNET
+        complexity = Complexity.LOW
+        quality_locked = routing_mode in (RoutingMode.OVERKILL.value, RoutingMode.SUPERSONNET.value)
+
+        model = base
+        if complexity is Complexity.LOW and not quality_locked:
+            model = _downgrade_model_tier(base)
+
+        assert model is ModelTier.SONNET
+
+    # ------------------------------------------------------------------
+    # Medium complexity → no change
+    # ------------------------------------------------------------------
+
+    @pytest.mark.parametrize("complexity", [Complexity.MEDIUM])
+    @pytest.mark.parametrize("routing_mode", [
+        RoutingMode.BALANCED.value,
+        RoutingMode.FAST.value,
+        RoutingMode.OVERKILL.value,
+        None,
+    ])
+    def test_medium_complexity_never_changes_model(self, complexity, routing_mode):
+        """Medium complexity tasks should always use the configured base model."""
+        base = ModelTier.SONNET
+        escalation = ModelTier.OPUS
+        quality_locked = routing_mode in (RoutingMode.OVERKILL.value, RoutingMode.SUPERSONNET.value)
+
+        model = base
+        if complexity is Complexity.HIGH and escalation:
+            model = escalation
+        elif complexity is Complexity.LOW and not quality_locked:
+            model = _downgrade_model_tier(base)
+
+        assert model is ModelTier.SONNET

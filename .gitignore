@@ -75,3 +75,6 @@ mobile/ios/Runner/GeneratedPluginRegistrant.m
 
 *.new
 .claude/worktrees/
+
+# Orchestrator runtime artifacts
+.graphify/
