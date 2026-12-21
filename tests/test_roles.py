@@ -56,6 +56,19 @@ class TestRoleToLegacyAgentName:
     def test_frontend_engineer_mapping(self):
         assert role_to_legacy_agent_name(AgentRole.FRONTEND_ENGINEER) == "frontend_engineer"
 
+    def test_all_roles_have_legacy_name(self):
+        """Every AgentRole value must have an entry in role_to_legacy_agent_name — no KeyError allowed."""
+        for role in AgentRole:
+            try:
+                name = role_to_legacy_agent_name(role)
+            except KeyError:
+                raise AssertionError(
+                    f"role_to_legacy_agent_name is missing entry for {role!r} ({role.value!r})"
+                )
+            assert isinstance(name, str) and name, (
+                f"role_to_legacy_agent_name({role!r}) returned empty/non-string: {name!r}"
+            )
+
 
 class TestGetRolesForWorkflow:
     def test_feature_development_roles(self):

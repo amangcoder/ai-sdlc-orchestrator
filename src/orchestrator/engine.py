@@ -10,6 +10,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+import structlog
+
 from orchestrator.agents import AgentInvocation, AgentResult, invoke_agent, invoke_agents_parallel
 from orchestrator.knowledge import (
     build_knowledge,
@@ -47,6 +49,7 @@ from orchestrator.models import (
     KnowledgeContext,
     ModelTier,
     OrchestratorConfig,
+    ParallelFixerRoundRecord,
     PhaseState,
     PhaseStatus,
     ResearchCacheContext,
@@ -58,9 +61,11 @@ from orchestrator.models import (
     normalize_verdict,
 )
 from orchestrator.observability import RunLogger
+from orchestrator.fixer import cluster_issues, dispatch_parallel_fixers, IssueCluster
 from orchestrator.phases import (
     PHASE_DEFINITIONS,
     build_engineer_prompt,
+    build_parallel_fixer_prompt,
     build_reviewer_prompt,
     get_engineer_tasks,
 )
@@ -72,9 +77,47 @@ from orchestrator.workflow_engine import (
     _rescue_artifacts_from_output,
     _rescue_misplaced_artifacts,
 )
+from orchestrator.knowledge_preflight import KnowledgePreflightResult, run_knowledge_preflight
 from orchestrator.workspace_manager import WorkspaceManager
 
+# ---------------------------------------------------------------------------
+# Fan-out phase support — lazy imports to avoid circular dependencies.
+# These are imported at call-site in _try_fanout_phase().
+# run_architecture_fanout is also imported at module scope so tests can patch
+# orchestrator.engine.run_architecture_fanout directly.
+# ---------------------------------------------------------------------------
+from orchestrator.fanout.architecture import run_architecture_fanout
+
+# Phase names (legacy + workflow) that map to fan-out coordinators.
+# The value is the canonical "fan-out phase type" used for dispatch.
+_FANOUT_PHASE_MAP: dict[str, str] = {
+    # Legacy phase names
+    "architect": "architecture",
+    # Workflow / generic phase names (for future-proofing)
+    "architecture": "architecture",
+    "engineering_plan": "engineering_plan",
+    "principal_engineer": "engineering_plan",
+    "ux": "ux",
+    "ux_spec": "ux",
+    "task_breakdown": "task_breakdown",
+}
+
+# Canonical fan-out phase types that are eligible for fan-out dispatch.
+_FANOUT_ELIGIBLE_PHASES: frozenset[str] = frozenset(
+    {"architecture", "engineering_plan", "ux", "task_breakdown"}
+)
+
+# Maps canonical fan-out phase type → artifact filename (without .json extension)
+# used to persist merged fan-out artifacts to the workspace artifact store.
+_FANOUT_ARTIFACT_FILE: dict[str, str] = {
+    "architecture": "architecture",
+    "engineering_plan": "engineering_plan",
+    "ux": "ux_spec",
+    "task_breakdown": "tasks",
+}
+
 logger = logging.getLogger(__name__)
+_structlog_logger = structlog.get_logger(__name__)
 
 PHASE_ORDER = ["pm", "architect", "engineer", "qa", "env_setup", "qa_browser", "reviewer"]
 
@@ -581,6 +624,58 @@ class OrchestratorEngine:
 
         from orchestrator.models import RunStatus
 
+        # Knowledge readiness preflight — runs before any phase executes (REQ-001).
+        # Checks ai-code-knowledge index health; triggers a blocking rebuild when
+        # the score is below kb_threshold. skip_kb_check bypasses both calls.
+        # Failures degrade gracefully: log a warning and continue the pipeline
+        # rather than letting an exception abort the run.
+        try:
+            _preflight_result: KnowledgePreflightResult = await run_knowledge_preflight(
+                config=self.config,
+                threshold=self.config.knowledge.kb_threshold,
+                skip=self.config.knowledge.skip_kb_check,
+                _project_root=self.project_root,
+            )
+        except Exception as _pf_exc:  # pragma: no cover — safety net
+            _structlog_logger.warning(
+                "engine.knowledge_preflight.failed",
+                reason="Unexpected exception from run_knowledge_preflight — continuing",
+                error=str(_pf_exc),
+                threshold=self.config.knowledge.kb_threshold,
+                run_id=state.run_id,
+            )
+            _preflight_result = KnowledgePreflightResult(
+                score=0.0,
+                threshold=self.config.knowledge.kb_threshold,
+                rebuilt=False,
+                rebuild_duration_ms=None,
+                skipped=True,
+            )
+
+        _preflight_decision = (
+            "skipped"
+            if _preflight_result.skipped
+            else ("triggered_rebuild" if _preflight_result.rebuilt else "passed")
+        )
+        _structlog_logger.info(
+            "engine.knowledge_preflight",
+            decision=_preflight_decision,
+            score=_preflight_result.score,
+            threshold=_preflight_result.threshold,
+            rebuilt=_preflight_result.rebuilt,
+            rebuild_duration_ms=_preflight_result.rebuild_duration_ms,
+            skipped=_preflight_result.skipped,
+            run_id=state.run_id,
+        )
+        self.run_logger.log_event("knowledge_preflight", {
+            "decision": _preflight_decision,
+            "score": _preflight_result.score,
+            "threshold": _preflight_result.threshold,
+            "rebuilt": _preflight_result.rebuilt,
+            "rebuild_duration_ms": _preflight_result.rebuild_duration_ms,
+            "skipped": _preflight_result.skipped,
+        })
+
         # Optional debate phase — runs before the main pipeline
         if self.dry_run:
             logger.info("Dry run enabled — planning only, no agents will be invoked.")
@@ -1040,6 +1135,154 @@ class OrchestratorEngine:
             if phase_name == "reviewer" and not single_phase:
                 await self._handle_review_cycle(state, workspace, feature_request)
 
+    async def _try_fanout_phase(
+        self,
+        phase_name: str,
+        phase_def: Any,
+        state: RunState,
+        workspace: Path,
+        feature_request: str,
+    ) -> dict[str, Any] | None:
+        """Attempt to run a phase via fan-out coordinator instead of single agent.
+
+        Returns the merged artifact dict when fan-out succeeds, or ``None`` when
+        fan-out is not applicable (turbo mode, kill-switch, unsupported phase)
+        and the caller should fall through to the legacy single-agent path.
+        """
+        from orchestrator.models import SpeedMode
+
+        # Gate 1: global kill-switch
+        if not self.config.fanout_enabled:
+            logger.debug("Fan-out disabled by config.fanout_enabled=False")
+            return None
+
+        # Gate 2: resolve canonical fan-out phase type
+        fanout_type = _FANOUT_PHASE_MAP.get(phase_name)
+        if fanout_type is None or fanout_type not in _FANOUT_ELIGIBLE_PHASES:
+            return None
+
+        # Gate 3: speed_mode — turbo skips fan-out entirely
+        speed = self.config.speed_mode or SpeedMode.STANDARD
+        if speed == SpeedMode.TURBO:
+            logger.debug("Fan-out skipped: speed_mode=turbo")
+            return None
+
+        _structlog_logger.info(
+            "engine.fanout_dispatch",
+            phase=phase_name,
+            fanout_type=fanout_type,
+            speed_mode=speed.value,
+        )
+
+        artifacts_dir = workspace / "artifacts"
+        artifact: dict[str, Any] | None = None
+
+        try:
+            if fanout_type == "architecture":
+                prd_path = artifacts_dir / "prd.json"
+                pm_artifact = json.loads(prd_path.read_text()) if prd_path.exists() else {}
+
+                artifact = await run_architecture_fanout(
+                    config=self.config,
+                    workspace=workspace,
+                    feature_request=feature_request,
+                    pm_artifact=pm_artifact,
+                    run_logger=self.run_logger,
+                )
+
+            elif fanout_type == "engineering_plan":
+                from orchestrator.fanout.engineering_plan import run_engineering_plan_fanout
+
+                prd_path = artifacts_dir / "prd.json"
+                prd = json.loads(prd_path.read_text()) if prd_path.exists() else {}
+
+                dispatch_result = await run_engineering_plan_fanout(
+                    config=self.config,
+                    workspace=workspace,
+                    feature_request=feature_request,
+                    prd=prd,
+                    speed_mode=speed,
+                    run_logger=self.run_logger,
+                )
+                if dispatch_result is not None:
+                    artifact = dispatch_result.artifact
+
+            elif fanout_type == "ux":
+                from orchestrator.fanout.ux import run_ux_fanout
+
+                prd_path = artifacts_dir / "prd.json"
+                prd = json.loads(prd_path.read_text()) if prd_path.exists() else {}
+
+                artifact = await run_ux_fanout(
+                    config=self.config,
+                    workspace=workspace,
+                    feature_request=feature_request,
+                    prd=prd,
+                    run_logger=self.run_logger,
+                )
+
+            elif fanout_type == "task_breakdown":
+                from orchestrator.fanout.task_breakdown import run_task_breakdown_fanout
+
+                tasks_path = artifacts_dir / "tasks.json"
+                if tasks_path.exists():
+                    tasks_data = json.loads(tasks_path.read_text())
+                    task_list = tasks_data.get("tasks", []) if isinstance(tasks_data, dict) else tasks_data
+                else:
+                    task_list = []
+
+                phase_state = state.phases[phase_name]
+                dispatch_result = await run_task_breakdown_fanout(
+                    config=self.config,
+                    workspace=workspace,
+                    feature_request=feature_request,
+                    task_list=task_list,
+                    run_logger=self.run_logger,
+                    model=phase_state.model_tier,
+                )
+                if dispatch_result is not None:
+                    artifact = dispatch_result.artifact
+
+            else:
+                logger.warning(f"No fan-out coordinator for type: {fanout_type}")
+                return None
+
+        except Exception as exc:
+            logger.error(
+                f"Fan-out coordinator failed for {fanout_type}: {exc}. "
+                "Falling back to single-agent execution.",
+                exc_info=True,
+            )
+            return None
+
+        if artifact is None:
+            return None
+
+        # ── Persist merged artifact to the workspace artifact store ───────
+        # Downstream phases and _validate_phase_artifacts() expect the
+        # merged artifact to exist on disk.  The fan-out merge functions
+        # produce the dict in memory; we write it here so the validation
+        # gate in _run_phase() can find the file.
+        artifact_name = _FANOUT_ARTIFACT_FILE.get(fanout_type)
+        if artifact_name:
+            artifact_path = artifacts_dir / f"{artifact_name}.json"
+            artifacts_dir.mkdir(parents=True, exist_ok=True)
+            artifact_path.write_text(json.dumps(artifact, indent=2, default=str))
+            _structlog_logger.info(
+                "engine.fanout_artifact_persisted",
+                phase=phase_name,
+                fanout_type=fanout_type,
+                artifact_path=str(artifact_path),
+            )
+        else:
+            logger.warning(
+                "No artifact file mapping for fan-out type %s; "
+                "merged artifact not persisted to disk",
+                fanout_type,
+            )
+
+        return artifact
+
     async def _run_phase(
         self,
         phase_name: str,
@@ -1062,6 +1305,32 @@ class OrchestratorEngine:
         if phase_name == "engineer":
             await self._run_engineer_phase(state, workspace, feature_request)
             return
+
+        # ── Fan-out dispatch ─────────────────────────────────────────────────
+        # Try to execute this phase via a parallel fan-out coordinator.
+        # If the coordinator returns a result, write it as the phase artifact
+        # and skip the single-agent path below.  If it returns None (turbo
+        # mode, kill-switch, or unsupported phase), fall through to the
+        # existing single-agent logic unchanged.
+        fanout_artifact = await self._try_fanout_phase(
+            phase_name, phase_def, state, workspace, feature_request,
+        )
+        if fanout_artifact is not None:
+            _structlog_logger.info(
+                "engine.fanout_completed",
+                phase=phase_name,
+                artifact_keys=list(fanout_artifact.keys()) if isinstance(fanout_artifact, dict) else None,
+            )
+            # _try_fanout_phase persists the merged artifact to disk.
+            # Validate it using the same gate as the single-agent path.
+            artifact_errors = self._validate_phase_artifacts(phase_def, workspace)
+            if artifact_errors:
+                phase_state.status = PhaseStatus.FAILED
+                phase_state.error = f"Fan-out artifact validation: {list(artifact_errors.values())}"
+                return
+            phase_state.status = PhaseStatus.COMPLETED
+            return
+        # ── End fan-out dispatch ─────────────────────────────────────────────
 
         prompt = phase_def.build_prompt(feature_request, workspace, self.config)
 
@@ -1384,13 +1653,60 @@ class OrchestratorEngine:
             if not result.success:
                 logger.error(f"Task {task['task_id']} failed: {result.error}")
 
+    @staticmethod
+    def _extract_issues_from_review(review_data: dict[str, Any]) -> list[Any]:
+        """Extract issues from a review/QA rejection artifact.
+
+        Returns a list of lightweight namespace objects carrying ``file_path``,
+        ``severity``, ``description``, ``line``, and ``suggestion`` attributes
+        so that :func:`cluster_issues` can group them by shared file affinity.
+
+        The review/QA models use ``file`` as the attribute name, whereas the
+        clusterer expects ``file_path``; this adapter bridges that gap.
+        """
+        from types import SimpleNamespace
+
+        raw_issues = review_data.get("issues", [])
+        adapted: list[Any] = []
+        for raw in raw_issues:
+            if isinstance(raw, dict):
+                adapted.append(SimpleNamespace(
+                    file_path=raw.get("file"),
+                    file=raw.get("file"),
+                    severity=raw.get("severity", "unknown"),
+                    description=raw.get("description", ""),
+                    line=raw.get("line"),
+                    suggestion=raw.get("suggestion"),
+                ))
+            else:
+                # Already a model instance — add file_path alias if missing
+                fp = getattr(raw, "file_path", None) or getattr(raw, "file", None)
+                adapted.append(SimpleNamespace(
+                    file_path=fp,
+                    file=getattr(raw, "file", None),
+                    severity=getattr(raw, "severity", "unknown"),
+                    description=getattr(raw, "description", ""),
+                    line=getattr(raw, "line", None),
+                    suggestion=getattr(raw, "suggestion", None),
+                ))
+        return adapted
+
     async def _handle_review_cycle(
         self,
         state: RunState,
         workspace: Path,
         feature_request: str,
     ) -> None:
-        """Handle review feedback loop: reviewer -> engineer -> qa -> reviewer."""
+        """Handle review feedback loop: reviewer -> engineer -> qa -> reviewer.
+
+        When the review rejection contains multiple independent issues (grouped
+        by file affinity via :func:`cluster_issues`) and parallel fixers are
+        enabled (``config.fixer.parallel_fixers``), the fix step fans out to
+        parallel agents in isolated worktrees — mirroring the behaviour in
+        :meth:`WorkflowEngine._handle_verdict_rework`.
+
+        Otherwise the legacy single-agent path is used.
+        """
         review_path = workspace / "artifacts" / "review.json"
 
         while state.review_cycles < state.max_review_cycles:
@@ -1412,29 +1728,85 @@ class OrchestratorEngine:
                 logger.warning("Max review cycles reached, escalating to human")
                 break
 
-            state.phases["engineer"] = PhaseState()
-            engineer_prompt = build_engineer_prompt(
-                feature_request, workspace, self.config
-            ) + f"\n\n## Review Feedback\n\n```json\n{json.dumps(review_data, indent=2)}\n```\n\nAddress the issues raised in the review."
+            # ----- Parallel fixer gate -----
+            issues = self._extract_issues_from_review(review_data)
+            clusters = cluster_issues(issues)
+            use_parallel = (
+                len(clusters) >= 2
+                and self.config.fixer.parallel_fixers
+                and not self.dry_run
+            )
 
-            if not self.dry_run:
-                agent_config = self.config.agents.get("engineer")
-                result = await self._invoke_with_retry(
-                    agent_name="engineer",
-                    prompt=engineer_prompt,
-                    model=agent_config.model if agent_config else ModelTier.SONNET,
-                    max_turns=agent_config.max_turns if agent_config else 80,
-                    max_retries=2,
-                    escalation_model=agent_config.escalation_model if agent_config else None,
-                    workspace=workspace,
+            if use_parallel:
+                logger.info(
+                    "Parallel fixer dispatch: %d clusters from %d issues",
+                    len(clusters), len(issues),
                 )
-                state.total_cost_usd += result.cost_usd
-                state.total_input_tokens += result.input_tokens
-                state.total_output_tokens += result.output_tokens
-                if not result.success:
-                    state.phases["engineer"].status = PhaseStatus.FAILED
-                    break
 
+                def _prompt_builder(cluster: IssueCluster) -> str:
+                    return build_parallel_fixer_prompt(
+                        cluster,
+                        feature_request=feature_request,
+                        workspace=workspace,
+                        context={"review_feedback": review_data},
+                    )
+
+                parallel_result = await dispatch_parallel_fixers(
+                    clusters=clusters,
+                    config=self.config.fixer,
+                    project_root=self.project_root,
+                    workspace=workspace,
+                    state=state,
+                    prompt_builder=_prompt_builder,
+                    run_logger=self.run_logger,
+                )
+
+                # Record telemetry
+                state.total_cost_usd += parallel_result.total_cost_usd
+                state.parallel_fixer_rounds.append(ParallelFixerRoundRecord(
+                    cycle_index=state.review_cycles,
+                    clusters_detected=len(clusters),
+                    agents_spawned=parallel_result.clusters_dispatched,
+                    agents_succeeded=len(parallel_result.agents_succeeded),
+                    agents_failed=len(parallel_result.agents_failed),
+                    total_cost_usd=parallel_result.total_cost_usd,
+                ))
+
+                if parallel_result.merge_warnings:
+                    for warning in parallel_result.merge_warnings:
+                        logger.warning("Parallel fixer merge warning: %s", warning)
+
+                # If ALL agents failed, treat as engineer failure
+                if not parallel_result.agents_succeeded:
+                    logger.error("All parallel fixer agents failed in review cycle %d", state.review_cycles)
+                    state.phases["engineer"] = PhaseState(status=PhaseStatus.FAILED)
+                    break
+            else:
+                # ----- Legacy single-agent fix path -----
+                state.phases["engineer"] = PhaseState()
+                engineer_prompt = build_engineer_prompt(
+                    feature_request, workspace, self.config
+                ) + f"\n\n## Review Feedback\n\n```json\n{json.dumps(review_data, indent=2)}\n```\n\nAddress the issues raised in the review."
+
+                if not self.dry_run:
+                    agent_config = self.config.agents.get("engineer")
+                    result = await self._invoke_with_retry(
+                        agent_name="engineer",
+                        prompt=engineer_prompt,
+                        model=agent_config.model if agent_config else ModelTier.SONNET,
+                        max_turns=agent_config.max_turns if agent_config else 80,
+                        max_retries=2,
+                        escalation_model=agent_config.escalation_model if agent_config else None,
+                        workspace=workspace,
+                    )
+                    state.total_cost_usd += result.cost_usd
+                    state.total_input_tokens += result.input_tokens
+                    state.total_output_tokens += result.output_tokens
+                    if not result.success:
+                        state.phases["engineer"].status = PhaseStatus.FAILED
+                        break
+
+            # ----- QA + re-review (shared by both paths) -----
             state.phases["qa"] = PhaseState()
             await self._run_phase("qa", state, workspace, feature_request)
             if state.phases["qa"].status == PhaseStatus.FAILED:

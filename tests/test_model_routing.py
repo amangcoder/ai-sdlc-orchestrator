@@ -175,12 +175,18 @@ class TestApplyRoutingMode:
         assert config.agents["documentation_engineer"].model == ModelTier.HAIKU
         assert config.agents["tpm"].model == ModelTier.HAIKU
 
-    def test_balanced_planning_is_opus(self):
+    def test_balanced_planning_is_sonnet_with_opus_escalation(self):
+        """BALANCED planning: base=Sonnet (medium), escalation=Opus (high+).
+
+        Planning used to be pinned to Opus, but that caused MEDIUM-complexity
+        tasks to run on Opus. The rule is now: low→Haiku, medium→Sonnet,
+        high+→Opus (via proactive escalation in workflow_engine).
+        """
         config = _make_config()
         apply_routing_mode(config, RoutingMode.BALANCED)
 
-        assert config.agents["pm"].model == ModelTier.OPUS
-        assert config.agents["pm"].escalation_model is None
+        assert config.agents["pm"].model == ModelTier.SONNET
+        assert config.agents["pm"].escalation_model == ModelTier.OPUS
 
     def test_balanced_coding_is_sonnet_with_opus_escalation(self):
         config = _make_config()

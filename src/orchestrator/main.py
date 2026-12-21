@@ -256,6 +256,10 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="Enable AICoder knowledge integration for faster agent exploration")
     parser.add_argument("--no-knowledge", dest="knowledge", action="store_false",
                         help="Disable AICoder knowledge integration")
+    parser.add_argument("--kb-threshold", type=float, default=0.6,
+                        help="Knowledge base readiness threshold (0.0-1.0, default 0.6) — triggers rebuild if below threshold")
+    parser.add_argument("--skip-kb-check", action="store_true",
+                        help="Skip knowledge base readiness preflight check entirely")
     parser.add_argument("--no-checklist-verify", dest="checklist_verify",
                         action="store_false", default=None,
                         help="Skip post-write quality checklist verification in planning agents")
@@ -773,6 +777,10 @@ def main() -> None:
         config.max_concurrent_agents = args.max_concurrent_agents
     if args.checklist_verify is not None:
         config.checklist_verify = args.checklist_verify
+    if args.kb_threshold is not None:
+        config.knowledge.kb_threshold = args.kb_threshold
+    if args.skip_kb_check:
+        config.knowledge.skip_kb_check = args.skip_kb_check
 
     # Bootstrap knowledge BEFORE speed classification so the classifier
     # gets rich codebase context (module structure, key symbols, architecture)

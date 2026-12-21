@@ -14,6 +14,7 @@ from orchestrator.models import (
     ResearchCacheConfig,
     ResearchCacheContext,
 )
+from orchestrator.fixer.issue_clusterer import IssueCluster
 from orchestrator.phases import (
     PHASE_DEFINITIONS,
     PROMPT_BUILDERS,
@@ -25,6 +26,7 @@ from orchestrator.phases import (
     build_env_setup_prompt,
     build_fixer_prompt,
     build_frontend_engineer_prompt,
+    build_parallel_fixer_prompt,
     build_pm_prompt,
     build_principal_engineer_prompt,
     build_qa_browser_prompt,
@@ -364,6 +366,193 @@ class TestBuildFixerPrompt:
 
     def test_fixer_not_in_phase_definitions(self):
         assert "fixer" not in PHASE_DEFINITIONS
+
+
+# ---------------------------------------------------------------------------
+# Tests for build_parallel_fixer_prompt
+# ---------------------------------------------------------------------------
+
+class _SimpleIssue:
+    """Minimal stand-in for QAIssue / ReviewIssue used in tests."""
+
+    def __init__(self, description: str, file_path: str | None = None, severity: str = "error"):
+        self.description = description
+        self.file_path = file_path
+        self.severity = severity
+        self.line: int | None = None
+        self.suggestion: str | None = None
+
+
+class TestBuildParallelFixerPrompt:
+    """REQ-011 / AC-010: build_parallel_fixer_prompt is cluster-scoped."""
+
+    def _make_cluster(
+        self,
+        cluster_id: str = "0",
+        issues: list | None = None,
+        files: frozenset | None = None,
+    ) -> IssueCluster:
+        return IssueCluster(
+            cluster_id=cluster_id,
+            issues=issues or [],
+            files=files or frozenset(),
+        )
+
+    # --- importability ---
+
+    def test_importable(self):
+        """AC: build_parallel_fixer_prompt is importable from orchestrator.phases."""
+        from orchestrator.phases import build_parallel_fixer_prompt as fn  # noqa: F401
+        assert callable(fn)
+
+    def test_callable_with_minimal_args(self, tmp_workspace):
+        """Callable with (IssueCluster, str, Path) without error."""
+        cluster = self._make_cluster()
+        prompt = build_parallel_fixer_prompt(cluster, "Add feature", tmp_workspace)
+        assert isinstance(prompt, str)
+        assert len(prompt) > 0
+
+    # --- scoping: REQ-011 / AC-010 ---
+
+    def test_cluster_issues_appear_in_prompt(self, tmp_workspace):
+        """Issues belonging to the cluster appear in the prompt."""
+        issues = [_SimpleIssue("NullPointerException in auth.py", "auth.py")]
+        cluster = self._make_cluster(issues=issues, files=frozenset(["auth.py"]))
+        prompt = build_parallel_fixer_prompt(cluster, "Build app", tmp_workspace)
+        assert "NullPointerException in auth.py" in prompt
+
+    def test_cluster1_issues_absent_from_cluster0_prompt(self, tmp_workspace):
+        """REQ-011: Prompt for cluster-0 does NOT contain cluster-1 issues."""
+        issue_a = _SimpleIssue("Bug in routes.py", "routes.py")
+        issue_b = _SimpleIssue("Bug in models.py", "models.py")
+
+        cluster0 = self._make_cluster("0", issues=[issue_a], files=frozenset(["routes.py"]))
+        cluster1 = self._make_cluster("1", issues=[issue_b], files=frozenset(["models.py"]))
+
+        prompt0 = build_parallel_fixer_prompt(cluster0, "Build app", tmp_workspace)
+        prompt1 = build_parallel_fixer_prompt(cluster1, "Build app", tmp_workspace)
+
+        # Each prompt contains only its own issue
+        assert "Bug in routes.py" in prompt0
+        assert "Bug in models.py" not in prompt0
+
+        assert "Bug in models.py" in prompt1
+        assert "Bug in routes.py" not in prompt1
+
+    def test_cluster_files_shown_prominently(self, tmp_workspace):
+        """AC-010: The prompt prominently lists files owned by the cluster."""
+        cluster = self._make_cluster(
+            files=frozenset(["src/api/routes.py", "src/models/user.py"])
+        )
+        prompt = build_parallel_fixer_prompt(cluster, "Build app", tmp_workspace)
+        assert "src/api/routes.py" in prompt
+        assert "src/models/user.py" in prompt
+
+    def test_cluster_id_in_prompt(self, tmp_workspace):
+        """Cluster ID is referenced in the prompt for identification."""
+        cluster = self._make_cluster(cluster_id="42")
+        prompt = build_parallel_fixer_prompt(cluster, "Build app", tmp_workspace)
+        assert "42" in prompt
+
+    def test_feature_request_included(self, tmp_workspace):
+        """Feature request is included verbatim in the prompt."""
+        cluster = self._make_cluster()
+        prompt = build_parallel_fixer_prompt(cluster, "Add dark mode toggle", tmp_workspace)
+        assert "Add dark mode toggle" in prompt
+
+    # --- artifact inventory ---
+
+    def test_pipeline_artifacts_listed(self, tmp_workspace):
+        """Same pipeline artifact list as build_fixer_prompt is included."""
+        cluster = self._make_cluster()
+        prompt = build_parallel_fixer_prompt(cluster, "Build app", tmp_workspace)
+        for artifact in ["prd.json", "architecture.json", "tasks.json", "qa_report.json"]:
+            assert artifact in prompt
+
+    def test_artifact_presence_shown(self, tmp_workspace):
+        """Artifacts on disk are shown as present."""
+        arts = tmp_workspace / "artifacts"
+        (arts / "prd.json").write_text('{"title": "PRD"}')
+        cluster = self._make_cluster()
+        prompt = build_parallel_fixer_prompt(cluster, "Build app", tmp_workspace)
+        assert "present" in prompt or "missing" in prompt
+
+    # --- fixer report output path ---
+
+    def test_fixer_report_path_is_cluster_scoped(self, tmp_workspace):
+        """Fixer report output path is cluster-specific (not shared across agents)."""
+        cluster = self._make_cluster(cluster_id="3")
+        prompt = build_parallel_fixer_prompt(cluster, "Build app", tmp_workspace)
+        assert "fixer_report_cluster_3.json" in prompt
+
+    # --- optional context ---
+
+    def test_context_failed_step_injected(self, tmp_workspace):
+        """Optional context dict can inject failed_step into the prompt."""
+        cluster = self._make_cluster()
+        prompt = build_parallel_fixer_prompt(
+            cluster, "Build app", tmp_workspace,
+            context={"failed_step": "qa_executor"},
+        )
+        assert "qa_executor" in prompt
+
+    def test_context_error_output_injected(self, tmp_workspace):
+        """Optional context dict can inject error_output into the prompt."""
+        cluster = self._make_cluster()
+        prompt = build_parallel_fixer_prompt(
+            cluster, "Build app", tmp_workspace,
+            context={"error_output": "AssertionError: expected 200 got 404"},
+        )
+        assert "AssertionError: expected 200 got 404" in prompt
+
+    def test_long_error_output_truncated(self, tmp_workspace):
+        """Very long error output is truncated to keep the prompt manageable."""
+        cluster = self._make_cluster()
+        long_error = "x" * 10_000
+        prompt = build_parallel_fixer_prompt(
+            cluster, "Build app", tmp_workspace,
+            context={"error_output": long_error},
+        )
+        assert len(prompt) < 20_000
+
+    def test_no_context_does_not_raise(self, tmp_workspace):
+        """Calling without context= (None default) does not raise."""
+        cluster = self._make_cluster()
+        prompt = build_parallel_fixer_prompt(cluster, "Build app", tmp_workspace, context=None)
+        assert isinstance(prompt, str)
+
+    # --- issue formatting ---
+
+    def test_issue_severity_in_prompt(self, tmp_workspace):
+        """Issue severity label appears in the formatted issue list."""
+        issue = _SimpleIssue("Division by zero", severity="critical")
+        cluster = self._make_cluster(issues=[issue])
+        prompt = build_parallel_fixer_prompt(cluster, "Build app", tmp_workspace)
+        assert "critical" in prompt
+
+    def test_issue_suggestion_in_prompt(self, tmp_workspace):
+        """If an issue has a suggestion, it appears in the prompt."""
+        issue = _SimpleIssue("Missing type hint", "utils.py")
+        issue.suggestion = "Add -> None return type"
+        cluster = self._make_cluster(issues=[issue], files=frozenset(["utils.py"]))
+        prompt = build_parallel_fixer_prompt(cluster, "Build app", tmp_workspace)
+        assert "Add -> None return type" in prompt
+
+    def test_empty_cluster_does_not_raise(self, tmp_workspace):
+        """An IssueCluster with no issues produces a valid prompt string."""
+        cluster = self._make_cluster(issues=[], files=frozenset())
+        prompt = build_parallel_fixer_prompt(cluster, "Build app", tmp_workspace)
+        assert isinstance(prompt, str)
+
+    def test_issue_count_in_prompt(self, tmp_workspace):
+        """The prompt shows the number of issues assigned to the agent."""
+        issues = [
+            _SimpleIssue("Bug A", "a.py"),
+            _SimpleIssue("Bug B", "b.py"),
+        ]
+        cluster = self._make_cluster(issues=issues)
+        prompt = build_parallel_fixer_prompt(cluster, "Build app", tmp_workspace)
+        assert "2 issue" in prompt
 
 
 # ---------------------------------------------------------------------------

@@ -111,7 +111,7 @@ packages = ["src/orchestrator"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "."]
 asyncio_mode = "auto"
 markers = [
     "e2e: marks tests as end-to-end browser tests requiring Playwright and a running dashboard server",

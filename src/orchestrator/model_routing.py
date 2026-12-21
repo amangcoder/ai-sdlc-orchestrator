@@ -113,8 +113,18 @@ ROLE_CATEGORY: dict[AgentRole, AgentCategory] = {
     AgentRole.MEDIATOR: AgentCategory.DEBATE_MEDIATION,
     # Runtime validation & repair
     AgentRole.ENV_SETUP_ENGINEER: AgentCategory.CODING,
+    AgentRole.BUILD_VERIFICATION_ENGINEER: AgentCategory.VERIFICATION,
     AgentRole.QA_BROWSER_ENGINEER: AgentCategory.VERIFICATION,
     AgentRole.FIXER: AgentCategory.VERIFICATION,
+    # Fan-out specialist agents (parallel execution phases)
+    AgentRole.NEXTJS_ARCHITECT: AgentCategory.PLANNING,
+    AgentRole.DATABASE_ARCHITECT_SPECIALIST: AgentCategory.PLANNING,
+    AgentRole.NESTJS_ARCHITECT: AgentCategory.PLANNING,
+    AgentRole.FLUTTER_ARCHITECT: AgentCategory.PLANNING,
+    AgentRole.LLM_AGENTIC_ARCHITECT: AgentCategory.PLANNING,
+    AgentRole.PER_REQUIREMENT_UX_AGENT: AgentCategory.PLANNING,
+    AgentRole.PER_REQUIREMENT_ENG_PLANNER: AgentCategory.PLANNING,
+    AgentRole.PER_TASK_AGENT: AgentCategory.PLANNING,
 }
 
 # Each mode defines (base_model, escalation_model) per category.
@@ -144,12 +154,14 @@ MODE_DEFINITIONS: dict[RoutingMode, dict[AgentCategory, tuple[ModelTier, ModelTi
         AgentCategory.DEBATE_MEDIATION: (ModelTier.SONNET, ModelTier.OPUS),
     },
     RoutingMode.BALANCED: {
-        AgentCategory.PLANNING: (ModelTier.OPUS, None),
+        # Base model = medium-complexity tier; escalation kicks in on HIGH.
+        # low (downgrade) → Haiku, medium (base) → Sonnet, high+ (escalation) → Opus.
+        AgentCategory.PLANNING: (ModelTier.SONNET, ModelTier.OPUS),
         AgentCategory.CODING: (ModelTier.SONNET, ModelTier.OPUS),
         AgentCategory.VERIFICATION: (ModelTier.SONNET, ModelTier.OPUS),
         AgentCategory.LIGHTWEIGHT: (ModelTier.HAIKU, ModelTier.SONNET),
         AgentCategory.DEBATE_RESEARCH: (ModelTier.SONNET, ModelTier.OPUS),
-        AgentCategory.DEBATE_MEDIATION: (ModelTier.OPUS, None),
+        AgentCategory.DEBATE_MEDIATION: (ModelTier.SONNET, ModelTier.OPUS),
     },
     RoutingMode.OVERKILL: {
         AgentCategory.PLANNING: (ModelTier.OPUS, None),

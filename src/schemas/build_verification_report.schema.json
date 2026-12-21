@@ -1,0 +1,185 @@
+{
+  "$defs": {
+    "QAVerdict": {
+      "enum": [
+        "pass",
+        "fail"
+      ],
+      "title": "QAVerdict",
+      "type": "string"
+    }
+  },
+  "description": "Artifact produced by the BUILD_VERIFICATION_ENGINEER agent.\n\nCaptures the result of installing dependencies, running the build, and\nhitting a health-check endpoint after Code Review. Used as a fail-fast\ngate before the rest of the QA pipeline executes.",
+  "properties": {
+    "stack_detected": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Stack Detected"
+    },
+    "package_manager": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Package Manager"
+    },
+    "install_command": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Install Command"
+    },
+    "install_succeeded": {
+      "title": "Install Succeeded",
+      "type": "boolean"
+    },
+    "install_duration_seconds": {
+      "anyOf": [
+        {
+          "minimum": 0,
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Install Duration Seconds"
+    },
+    "install_error": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Install Error"
+    },
+    "build_command": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Build Command"
+    },
+    "build_succeeded": {
+      "title": "Build Succeeded",
+      "type": "boolean"
+    },
+    "build_duration_seconds": {
+      "anyOf": [
+        {
+          "minimum": 0,
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Build Duration Seconds"
+    },
+    "build_error": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Build Error"
+    },
+    "health_check_url": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Health Check Url"
+    },
+    "health_check_status": {
+      "enum": [
+        "passed",
+        "failed",
+        "skipped"
+      ],
+      "title": "Health Check Status",
+      "type": "string"
+    },
+    "health_check_http_code": {
+      "anyOf": [
+        {
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Health Check Http Code"
+    },
+    "health_check_error": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Health Check Error"
+    },
+    "issues": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Issues",
+      "type": "array"
+    },
+    "verdict": {
+      "$ref": "#/$defs/QAVerdict"
+    }
+  },
+  "required": [
+    "install_succeeded",
+    "build_succeeded",
+    "health_check_status",
+    "verdict"
+  ],
+  "title": "BuildVerificationReport",
+  "type": "object"
+}

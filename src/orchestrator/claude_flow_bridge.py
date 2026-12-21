@@ -67,6 +67,15 @@ ROLE_TOOL_FILTER: dict[str, list[str]] = {
     "frontend_code_reviewer": ["memory/search", "memory/list", "tasks/list", "tasks/results"],
     "security_engineer": ["memory/search", "memory/list", "tasks/list"],
     # TODO(aman): session tools reserved for future pipeline session persistence
+    # Fan-out specialist agents: full memory coordination capabilities
+    "nextjs_architect": ["memory/store", "memory/search", "memory/list"],
+    "database_architect_specialist": ["memory/store", "memory/search", "memory/list"],
+    "nestjs_architect": ["memory/store", "memory/search", "memory/list"],
+    "flutter_architect": ["memory/store", "memory/search", "memory/list"],
+    "llm_agentic_architect": ["memory/store", "memory/search", "memory/list"],
+    "per_requirement_ux_agent": ["memory/store", "memory/search", "memory/list"],
+    "per_requirement_eng_planner": ["memory/store", "memory/search", "memory/list"],
+    "per_task_agent": ["memory/store", "memory/search", "memory/list"],
 }
 
 # Default tools for roles not explicitly listed

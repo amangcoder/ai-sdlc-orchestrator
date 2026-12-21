@@ -20,6 +20,7 @@ from orchestrator.models import (
     Complexity,
     ModelTier,
     OrchestratorConfig,
+    ParallelFixerRoundRecord,
     PhaseState,
     PhaseStatus,
     QAVerdict,
@@ -34,6 +35,7 @@ from orchestrator.models import (
     WorkflowTaskState,
     normalize_verdict,
 )
+from orchestrator.fixer import cluster_issues, dispatch_parallel_fixers
 from orchestrator.model_routing import RoutingMode
 from orchestrator.research_cache import (
     cleanup_research_mcp_config,
@@ -1347,8 +1349,12 @@ class WorkflowEngine:
                     )
                     _error_marker = "--- ARTIFACT ERROR CONTEXT"
                     for task in tasks:
-                        if task.status == TaskStatus.COMPLETED and not invalid_artifacts:
-                            continue  # preserve tasks that already succeeded (only when all artifacts are structurally valid)
+                        if (
+                            task.status == TaskStatus.COMPLETED
+                            and not invalid_artifacts
+                            and not missing_artifacts
+                        ):
+                            continue  # preserve tasks only when ALL outputs are present and valid
                         task.status = TaskStatus.PENDING
                         # Replace any existing error context rather than accumulating duplicates
                         if _error_marker in task.description:
@@ -3650,6 +3656,7 @@ A previous attempt on this task was interrupted. Here is the partial output from
         "qa_report": "verdict",
         "qa_browser_report": "verdict",
         "env_setup_report": "verdict",
+        "build_verification_report": "verdict",
         "threat_model": "verdict",
         "vulnerability_report": "verdict",
         "fixer_report": "verdict",
@@ -3661,6 +3668,7 @@ A previous attempt on this task was interrupted. Here is the partial output from
         "qa_report": frozenset({QAVerdict.FAIL.value}),
         "qa_browser_report": frozenset({QAVerdict.FAIL.value}),
         "env_setup_report": frozenset({QAVerdict.FAIL.value}),
+        "build_verification_report": frozenset({QAVerdict.FAIL.value}),
         "threat_model": frozenset({SecurityVerdict.FAIL.value}),
         "vulnerability_report": frozenset({SecurityVerdict.FAIL.value}),
         "fixer_report": frozenset({"escalate"}),
@@ -3887,48 +3895,115 @@ existing working code intact.
             # 2. Archive the rejected artifact
             self._archive_verdict_artifact(rejected_artifact, workspace, cycle)
 
-            # 3. Build and execute a targeted fix task
-            fix_prompt = self._build_fix_prompt(
-                step, workspace, feedback_data, rejected_artifact, cycle,
+            # 3. Cluster issues and decide between parallel vs single-agent path
+            from types import SimpleNamespace
+            raw_issues = feedback_data.get("issues", [])
+            adapted_issues: list[Any] = []
+            for _i in raw_issues:
+                if isinstance(_i, dict):
+                    adapted_issues.append(SimpleNamespace(
+                        file_path=_i.get("file") or _i.get("file_path"),
+                    ))
+                else:
+                    _fp = getattr(_i, "file_path", None) or getattr(_i, "file", None)
+                    adapted_issues.append(SimpleNamespace(file_path=_fp))
+            clusters = cluster_issues(adapted_issues)
+
+            use_parallel = (
+                len(clusters) >= 2
+                and self.config.fixer.parallel_fixers
+                and not self.dry_run
             )
 
-            # Use the same agent role that owns this step
-            fix_agent_role = step.agent_role
-            agent_name = role_to_legacy_agent_name(fix_agent_role)
-            agent_config = self.config.agents.get(agent_name)
-            model = agent_config.model if agent_config else ModelTier.SONNET
-            max_turns = agent_config.max_turns if agent_config else 40
+            if use_parallel:
+                # --- Parallel fixer dispatch path ---
+                from orchestrator.phases import build_parallel_fixer_prompt
 
-            invocation = AgentInvocation(
-                agent_name=agent_name,
-                display_name=f"{agent_name}-fix-cycle-{cycle}",
-                prompt=fix_prompt,
-                model=model,
-                max_turns=max_turns,
-                workspace_dir=str(workspace),
-                project_root=str(self.project_root),
-                mcp_servers=self._mcp_servers_for_role(fix_agent_role.value),
-            )
-
-            if self.run_logger:
-                self.run_logger.log_event("verdict_rework_fix", {
-                    "step": step.name,
-                    "artifact": rejected_artifact,
-                    "cycle": cycle + 1,
-                    "max_cycles": max_cycles,
-                    "issue_count": len(feedback_data.get("issues", [])),
-                })
-
-            fix_result = await invoke_agent(invocation, run_state=self.state)
-            self.state.total_cost_usd += fix_result.cost_usd
-
-            if not fix_result.success:
-                logger.error("Fix agent failed during rework cycle %d — escalating", cycle + 1)
-                self.state.phases[phase_key].status = PhaseStatus.FAILED
-                self.state.phases[phase_key].error = (
-                    f"Fix agent failed during rework cycle {cycle + 1}"
+                logger.info(
+                    "Parallel fixer dispatch: %d clusters detected for step '%s' cycle %d",
+                    len(clusters), step.name, cycle + 1,
                 )
-                return False
+
+                if self.run_logger:
+                    self.run_logger.log_event("verdict_rework_fix_parallel", {
+                        "step": step.name,
+                        "artifact": rejected_artifact,
+                        "cycle": cycle + 1,
+                        "max_cycles": max_cycles,
+                        "clusters": len(clusters),
+                        "issue_count": len(raw_issues),
+                    })
+
+                dispatch_result = await dispatch_parallel_fixers(
+                    clusters,
+                    config=self.config.fixer,
+                    project_root=self.project_root,
+                    workspace=workspace,
+                    state=self.state,
+                    prompt_builder=lambda c: build_parallel_fixer_prompt(
+                        c, self.state.feature_request, workspace,
+                    ),
+                    run_logger=self.run_logger,
+                )
+
+                # Record telemetry
+                self.state.parallel_fixer_rounds.append(
+                    ParallelFixerRoundRecord(
+                        cycle_index=cycle,
+                        clusters_detected=len(clusters),
+                        agents_spawned=dispatch_result.clusters_dispatched,
+                        agents_succeeded=len(dispatch_result.agents_succeeded),
+                        agents_failed=len(dispatch_result.agents_failed),
+                        total_cost_usd=dispatch_result.total_cost_usd,
+                    )
+                )
+
+                # Update total cost
+                self.state.total_cost_usd += dispatch_result.total_cost_usd
+
+            else:
+                # --- Single-agent fix path (original behaviour) ---
+                fix_prompt = self._build_fix_prompt(
+                    step, workspace, feedback_data, rejected_artifact, cycle,
+                )
+
+                # Use the same agent role that owns this step
+                fix_agent_role = step.agent_role
+                agent_name = role_to_legacy_agent_name(fix_agent_role)
+                agent_config = self.config.agents.get(agent_name)
+                model = agent_config.model if agent_config else ModelTier.SONNET
+                max_turns = agent_config.max_turns if agent_config else 40
+
+                invocation = AgentInvocation(
+                    agent_name=agent_name,
+                    display_name=f"{agent_name}-fix-cycle-{cycle}",
+                    prompt=fix_prompt,
+                    model=model,
+                    max_turns=max_turns,
+                    workspace_dir=str(workspace),
+                    project_root=str(self.project_root),
+                    mcp_servers=self._mcp_servers_for_role(fix_agent_role.value),
+                )
+
+                if self.run_logger:
+                    self.run_logger.log_event("verdict_rework_fix", {
+                        "step": step.name,
+                        "artifact": rejected_artifact,
+                        "cycle": cycle + 1,
+                        "max_cycles": max_cycles,
+                        "issue_count": len(raw_issues),
+                    })
+
+                fix_result = await invoke_agent(invocation, run_state=self.state)
+                self.state.total_cost_usd += fix_result.cost_usd
+
+                if not fix_result.success:
+                    logger.error("Fix agent failed during rework cycle %d — escalating", cycle + 1)
+                    self.state.phases[phase_key].status = PhaseStatus.FAILED
+                    self.state.phases[phase_key].error = (
+                        f"Fix agent failed during rework cycle {cycle + 1}"
+                    )
+                    return False
 
             # 4. Re-evaluate: targeted re-evaluation focused on the fixed issues only.
             # We deliberately bypass the full _execute_step here to avoid running the

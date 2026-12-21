@@ -234,6 +234,58 @@ class TestBuildClaudeFlowPromptSection:
 
 
 # ---------------------------------------------------------------------------
+# Fan-out roles — memory/store coverage
+# ---------------------------------------------------------------------------
+
+
+class TestFanOutRolesMemoryStore:
+    """All 8 fan-out specialist roles must have 'memory/store' in their tool list."""
+
+    _FANOUT_ROLES = [
+        "nextjs_architect",
+        "database_architect_specialist",
+        "nestjs_architect",
+        "flutter_architect",
+        "llm_agentic_architect",
+        "per_requirement_ux_agent",
+        "per_requirement_eng_planner",
+        "per_task_agent",
+    ]
+
+    @pytest.mark.parametrize("role", _FANOUT_ROLES)
+    def test_all_fanout_roles_have_memory_store(self, role: str) -> None:
+        """Each fan-out role must be explicitly registered in ROLE_TOOL_FILTER
+        and must include 'memory/store' so agents can persist findings."""
+        assert role in ROLE_TOOL_FILTER, (
+            f"Fan-out role '{role}' is missing from ROLE_TOOL_FILTER"
+        )
+        tools = get_tools_for_role(role)
+        assert "memory/store" in tools, (
+            f"Fan-out role '{role}' does not have 'memory/store' in its tool list: {tools}"
+        )
+
+    @pytest.mark.parametrize("role", _FANOUT_ROLES)
+    def test_all_fanout_roles_have_memory_search(self, role: str) -> None:
+        tools = get_tools_for_role(role)
+        assert "memory/search" in tools, (
+            f"Fan-out role '{role}' does not have 'memory/search' in its tool list: {tools}"
+        )
+
+    @pytest.mark.parametrize("role", _FANOUT_ROLES)
+    def test_all_fanout_roles_have_memory_list(self, role: str) -> None:
+        tools = get_tools_for_role(role)
+        assert "memory/list" in tools, (
+            f"Fan-out role '{role}' does not have 'memory/list' in its tool list: {tools}"
+        )
+
+    def test_fanout_roles_return_non_empty_list(self) -> None:
+        """get_tools_for_role must return a non-empty list for every fan-out role."""
+        for role in self._FANOUT_ROLES:
+            tools = get_tools_for_role(role)
+            assert tools, f"Fan-out role '{role}' returned an empty tool list"
+
+
+# ---------------------------------------------------------------------------
 # _ALLOWED_TOOLS consistency
 # ---------------------------------------------------------------------------
 

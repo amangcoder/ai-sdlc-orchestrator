@@ -457,6 +457,13 @@ ROLE_REGISTRY: dict[AgentRole, RoleDefinition] = {
         access=RoleAccess.READ_WRITE,
         agent_file="env_setup_engineer.md",
     ),
+    AgentRole.BUILD_VERIFICATION_ENGINEER: RoleDefinition(
+        role=AgentRole.BUILD_VERIFICATION_ENGINEER,
+        title="Build Verification Engineer",
+        responsibility="Fail-fast gate after Code Review: installs dependencies, runs the build, and hits a health endpoint; produces build_verification_report.json so failures route back to Implementation before QA spends time downstream",
+        access=RoleAccess.READ_ONLY,
+        agent_file="build_verification_engineer.md",
+    ),
     AgentRole.QA_BROWSER_ENGINEER: RoleDefinition(
         role=AgentRole.QA_BROWSER_ENGINEER,
         title="QA Browser Engineer",
@@ -470,6 +477,63 @@ ROLE_REGISTRY: dict[AgentRole, RoleDefinition] = {
         responsibility="Diagnoses pipeline step failures, applies minimal targeted fixes, and produces fixer_report.json with verdict 'fixed' (retry) or 'escalate' (fall through to on_fail)",
         access=RoleAccess.READ_WRITE,
         agent_file="fixer.md",
+    ),
+    # --- Fan-out specialist agents (parallel execution phases) ---
+    AgentRole.NEXTJS_ARCHITECT: RoleDefinition(
+        role=AgentRole.NEXTJS_ARCHITECT,
+        title="Senior Next.js Architect",
+        responsibility="Frontend architecture: Next.js App Router, RSC, data fetching patterns, state management, component library design",
+        access=RoleAccess.READ_ONLY,
+        agent_file=None,
+    ),
+    AgentRole.DATABASE_ARCHITECT_SPECIALIST: RoleDefinition(
+        role=AgentRole.DATABASE_ARCHITECT_SPECIALIST,
+        title="Senior Database Architect",
+        responsibility="Database schema design, indexes, migrations, data access patterns, query optimization, consistency guarantees",
+        access=RoleAccess.READ_ONLY,
+        agent_file=None,
+    ),
+    AgentRole.NESTJS_ARCHITECT: RoleDefinition(
+        role=AgentRole.NESTJS_ARCHITECT,
+        title="Senior NestJS Architect",
+        responsibility="Backend service architecture: NestJS modules, DI, guards, interceptors, microservices, API design",
+        access=RoleAccess.READ_ONLY,
+        agent_file=None,
+    ),
+    AgentRole.FLUTTER_ARCHITECT: RoleDefinition(
+        role=AgentRole.FLUTTER_ARCHITECT,
+        title="Senior Flutter Architect",
+        responsibility="Mobile app architecture: Flutter widget tree, Riverpod state management, navigation, platform channels",
+        access=RoleAccess.READ_ONLY,
+        agent_file=None,
+    ),
+    AgentRole.LLM_AGENTIC_ARCHITECT: RoleDefinition(
+        role=AgentRole.LLM_AGENTIC_ARCHITECT,
+        title="LLM & Agentic-Tools Architect",
+        responsibility="AI/agent system architecture: multi-agent orchestration, tool use, memory, RAG, LLM integration patterns",
+        access=RoleAccess.READ_ONLY,
+        agent_file=None,
+    ),
+    AgentRole.PER_REQUIREMENT_UX_AGENT: RoleDefinition(
+        role=AgentRole.PER_REQUIREMENT_UX_AGENT,
+        title="Per-Requirement UX Agent",
+        responsibility="Produces UX specification for a single requirement: flows, states, components, interactions, edge cases",
+        access=RoleAccess.READ_ONLY,
+        agent_file=None,
+    ),
+    AgentRole.PER_REQUIREMENT_ENG_PLANNER: RoleDefinition(
+        role=AgentRole.PER_REQUIREMENT_ENG_PLANNER,
+        title="Per-Requirement Engineering Planner",
+        responsibility="Produces engineering sub-plan for a single requirement: implementation phases, risks, testing strategy",
+        access=RoleAccess.READ_ONLY,
+        agent_file=None,
+    ),
+    AgentRole.PER_TASK_AGENT: RoleDefinition(
+        role=AgentRole.PER_TASK_AGENT,
+        title="Per-Task Breakdown Agent",
+        responsibility="Refines and validates a single task from the task list, adds subtasks or clarifications as needed",
+        access=RoleAccess.READ_ONLY,
+        agent_file=None,
     ),
 }
 
@@ -577,7 +641,17 @@ def role_to_legacy_agent_name(role: AgentRole) -> str:
         AgentRole.MEDIATOR: "mediator",
         # QA Browser & Fixer roles
         AgentRole.ENV_SETUP_ENGINEER: "env_setup_engineer",
+        AgentRole.BUILD_VERIFICATION_ENGINEER: "build_verification_engineer",
         AgentRole.QA_BROWSER_ENGINEER: "qa_browser_engineer",
         AgentRole.FIXER: "fixer",
+        # Fan-out specialist agents (parallel execution phases)
+        AgentRole.NEXTJS_ARCHITECT: "nextjs_architect",
+        AgentRole.DATABASE_ARCHITECT_SPECIALIST: "database_architect_specialist",
+        AgentRole.NESTJS_ARCHITECT: "nestjs_architect",
+        AgentRole.FLUTTER_ARCHITECT: "flutter_architect",
+        AgentRole.LLM_AGENTIC_ARCHITECT: "llm_agentic_architect",
+        AgentRole.PER_REQUIREMENT_UX_AGENT: "per_requirement_ux_agent",
+        AgentRole.PER_REQUIREMENT_ENG_PLANNER: "per_requirement_eng_planner",
+        AgentRole.PER_TASK_AGENT: "per_task_agent",
     }
     return mapping[role]

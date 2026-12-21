@@ -1,5 +1,10 @@
 {
   "mcpServers": {
+    "playwright": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["@playwright/mcp@latest"]
+    },
     "knowledge-base": {
       "type": "stdio",
       "command": "node",
@@ -16,23 +21,6 @@
         "/Users/amangupta/Projects/AITools/ruflo/v3/mcp/server-entry.ts",
         "--tools",
         "memory,session,task,workflow,system,coordination,hooks,agent,terminal,browser,progress,performance,neural,embeddings,claims,hive-mind,analyze,config,transfer,wasm,autopilot,guidance,github,ruvllm"
-      ]
-    },
-    "ai-code-knowledge": {
-      "type": "stdio",
-      "command": "node",
-      "args": [
-        "/Users/amangupta/Projects/AICoder/mcp-server/dist/server.js"
-      ],
-      "env": {
-        "KNOWLEDGE_ROOT": "/Users/amangupta/Projects/Orchestrator/.knowledge"
-      }
-    },
-    "test-runner": {
-      "type": "stdio",
-      "command": "node",
-      "args": [
-        "/Users/amangupta/Projects/sdlc-mcp-servers/test-runner/dist/index.js"
       ]
     }
   }

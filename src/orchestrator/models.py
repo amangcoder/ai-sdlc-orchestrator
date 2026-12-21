@@ -181,8 +181,18 @@ class AgentRole(str, Enum):
     MEDIATOR = "mediator"
     # --- Runtime validation & repair ---
     ENV_SETUP_ENGINEER = "env_setup_engineer"
+    BUILD_VERIFICATION_ENGINEER = "build_verification_engineer"
     QA_BROWSER_ENGINEER = "qa_browser_engineer"
     FIXER = "fixer"
+    # --- Fan-out specialist agents (parallel execution phases) ---
+    NEXTJS_ARCHITECT = "nextjs_architect"
+    DATABASE_ARCHITECT_SPECIALIST = "database_architect_specialist"
+    NESTJS_ARCHITECT = "nestjs_architect"
+    FLUTTER_ARCHITECT = "flutter_architect"
+    LLM_AGENTIC_ARCHITECT = "llm_agentic_architect"
+    PER_REQUIREMENT_UX_AGENT = "per_requirement_ux_agent"
+    PER_REQUIREMENT_ENG_PLANNER = "per_requirement_eng_planner"
+    PER_TASK_AGENT = "per_task_agent"
 
 
 class RoleAccess(str, Enum):
@@ -904,6 +914,16 @@ class CrashEvent(BaseModel):
     cost_at_crash: float = 0.0
 
 
+class ParallelFixerRoundRecord(BaseModel):
+    """Records telemetry for a parallel fixer dispatch round."""
+    cycle_index: int
+    clusters_detected: int
+    agents_spawned: int
+    agents_succeeded: int
+    agents_failed: int
+    total_cost_usd: float
+
+
 # --- Orchestrator State ---
 
 class PhaseState(BaseModel):
@@ -961,6 +981,8 @@ class RunState(BaseModel):
     crash_count: int = 0
     active_worktrees: list[WorktreeRecord] = Field(default_factory=list)
     crash_history: list[CrashEvent] = Field(default_factory=list)
+    # Parallel fixer telemetry fields
+    parallel_fixer_rounds: list[ParallelFixerRoundRecord] = Field(default_factory=list)
 
 
 # --- Agent Configuration ---
@@ -1004,6 +1026,8 @@ class KnowledgeConfig(BaseModel):
     skip_features: bool = False
     watcher_enabled: bool = True
     watcher_debounce_seconds: float = 5.0
+    kb_threshold: float = 0.6        # Knowledge base readiness threshold (0.0-1.0); triggers rebuild if below threshold
+    skip_kb_check: bool = False       # If True, bypass the knowledge base preflight check entirely
 
 
 class KnowledgeContext(BaseModel):
@@ -1307,6 +1331,10 @@ class FixerConfig(BaseModel):
     speed_modes: list[str] = Field(default_factory=lambda: ["thorough", "paranoid"])
     model: str = "sonnet"
     escalation_model: str = "opus"
+    parallel_fixers: bool = True
+    max_parallel_fixers: int = Field(default=5, ge=1, le=10)
+
+    model_config = {"extra": "forbid"}
 
 
 class OrchestratorConfig(BaseModel):
@@ -1347,6 +1375,7 @@ class OrchestratorConfig(BaseModel):
     rag: RAGConfig = Field(default_factory=RAGConfig)
     routing_mode: str | None = None
     speed_mode: SpeedMode | None = None
+    fanout_enabled: bool = True
     database: DatabaseConfig = Field(default_factory=DatabaseConfig)
     fixer: FixerConfig = Field(default_factory=FixerConfig)
 
@@ -1821,6 +1850,31 @@ class EnvSetupReport(BaseModel):
     verdict: QAVerdict
 
 
+class BuildVerificationReport(BaseModel):
+    """Artifact produced by the BUILD_VERIFICATION_ENGINEER agent.
+
+    Captures the result of installing dependencies, running the build, and
+    hitting a health-check endpoint after Code Review. Used as a fail-fast
+    gate before the rest of the QA pipeline executes.
+    """
+    stack_detected: str | None = None
+    package_manager: str | None = None
+    install_command: str | None = None
+    install_succeeded: bool
+    install_duration_seconds: float | None = Field(default=None, ge=0)
+    install_error: str | None = None
+    build_command: str | None = None
+    build_succeeded: bool
+    build_duration_seconds: float | None = Field(default=None, ge=0)
+    build_error: str | None = None
+    health_check_url: str | None = None
+    health_check_status: Literal["passed", "failed", "skipped"]
+    health_check_http_code: int | None = Field(default=None, ge=0)
+    health_check_error: str | None = None
+    issues: list[str] = Field(default_factory=list)
+    verdict: QAVerdict
+
+
 class BrowserTestResult(BaseModel):
     """Result for a single browser-based acceptance-criterion test."""
     ac_id: str = Field(min_length=1)
@@ -1894,6 +1948,7 @@ ARTIFACT_MODELS: dict[str, type[BaseModel]] = {
     "refactoring_plan": RefactoringPlan,
     # Runtime validation & repair artifacts
     "env_setup_report": EnvSetupReport,
+    "build_verification_report": BuildVerificationReport,
     "qa_browser_report": QABrowserReport,
     "fixer_report": FixerReport,
 }
